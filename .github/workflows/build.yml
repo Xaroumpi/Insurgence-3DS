@@ -1,7 +1,18 @@
+
 name: Build Insurgence 3DS Runtime
 
 on:
   workflow_dispatch:
+    inputs:
+      linear_heap_mib:
+        description: Linear graphics memory in MiB (0 = default)
+        type: choice
+        default: "16"
+        options:
+          - "16"
+          - "24"
+          - "32"
+          - "0"
 
 permissions:
   contents: read
@@ -18,6 +29,137 @@ jobs:
           cd rmxp3ds
           git checkout eb54f946f81775fb0ef63f3c680b55ce4c7d6608
           git submodule update --init --recursive
+
+      - name: Apply Insurgence memory patch
+        working-directory: rmxp3ds
+        env:
+          LINEAR_HEAP_MIB: ${{ inputs.linear_heap_mib }}
+        run: |
+          mkdir -p build-logs
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          root = Path("runtime")
+          heap_mib = int(os.environ["LINEAR_HEAP_MIB"])
+          assert heap_mib in (0, 16, 24, 32)
+
+          def find_source(name, marker):
+              matches = [
+                  p for p in root.rglob(name)
+                  if marker in p.read_text(errors="ignore")
+              ]
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      f"Expected exactly one {name}: {matches}"
+                  )
+              return matches[0]
+
+          def replace_once(source, old, new):
+              if source.count(old) != 1:
+                  raise RuntimeError(
+                      f"Patch marker missing or duplicated: {old}"
+                  )
+              return source.replace(old, new, 1)
+
+          main = find_source(
+              "main3ds.cpp",
+              "u32 __stacksize__ = 256 * 1024;"
+          )
+
+          source = main.read_text()
+
+          source = replace_once(
+              source,
+              "u32 __stacksize__ = 256 * 1024;",
+              "u32 __stacksize__ = 256 * 1024;\n"
+              f"u32 __ctru_linear_heap_size = {heap_mib} * 1024 * 1024;\n"
+              "extern u32 __ctru_heap_size;"
+          )
+
+          marker = (
+              'if (!socBuffer && freopen(STDERR_FILE, "w", stderr)) '
+              'setvbuf(stderr, nullptr, _IONBF, 0);'
+          )
+
+          source = replace_once(
+              source,
+              marker,
+              marker + '\n'
+              'fprintf(stderr, "[INSURGENCE MEMORY TEST]\\n");\n'
+              'fprintf(stderr, "Application heap: %lu bytes\\n", '
+              '(unsigned long)__ctru_heap_size);\n'
+              'fprintf(stderr, "Linear heap: %lu bytes\\n", '
+              '(unsigned long)__ctru_linear_heap_size);\n'
+              'fprintf(stderr, "Linear free: %lu bytes\\n", '
+              '(unsigned long)linearSpaceFree());\n'
+          )
+
+          main.write_text(source)
+          print("Patched:", main)
+
+          bitmap = find_source(
+              "bitmap.cpp",
+              "Bitmap::Bitmap(const char *filename)"
+          )
+
+          source = bitmap.read_text()
+
+          source = replace_once(
+              source,
+              '#include "bitmap.h"',
+              '#include "bitmap.h"\n'
+              '#ifdef __3DS__\n'
+              '#include <malloc.h>\n'
+              '#include <cstdio>\n'
+              '#endif'
+          )
+
+          marker = "    BitmapOpenHandler handler;"
+
+          source = replace_once(
+              source,
+              marker,
+              '#ifdef __3DS__\n'
+              '    if (filenameStd.find("Tilesets/") '
+              '!= std::string::npos) {\n'
+              '        struct mallinfo mi = mallinfo();\n'
+              '        std::fprintf(stderr, '
+              '"[TILESET] Loading %s\\n", filename);\n'
+              '        std::fprintf(stderr, '
+              '"[MEMORY] Arena=%lu Used=%lu Free=%lu\\n",\n'
+              '            (unsigned long)mi.arena,\n'
+              '            (unsigned long)mi.uordblks,\n'
+              '            (unsigned long)mi.fordblks);\n'
+              '    }\n'
+              '#endif\n'
+              + marker
+          )
+
+          marker = "    SDL_Surface *imgSurf = handler.surface;"
+
+          source = replace_once(
+              source,
+              marker,
+              marker + '\n'
+              '#ifdef __3DS__\n'
+              '    if (imgSurf && '
+              'filenameStd.find("Tilesets/") '
+              '!= std::string::npos) {\n'
+              '        std::fprintf(stderr, '
+              '"[TILESET] Decoded %s: %d x %d\\n",\n'
+              '            filename, imgSurf->w, imgSurf->h);\n'
+              '    }\n'
+              '#endif\n'
+          )
+
+          bitmap.write_text(source)
+          print("Patched:", bitmap)
+          print(f"Requested linear heap: {heap_mib} MiB")
+          PY
+
+          git -C runtime diff > build-logs/memory-patch.diff
 
       - name: Prepare build environment
         working-directory: rmxp3ds
@@ -55,7 +197,7 @@ jobs:
       - name: Upload compiled 3DS runtime
         uses: actions/upload-artifact@v4
         with:
-          name: Insurgence-3DS-Runtime
+          name: Insurgence-3DS-Memory-Test
           path: rmxp3ds/runtime/build-3ds/mkxp/mkxp-z.3dsx
           if-no-files-found: error
 
