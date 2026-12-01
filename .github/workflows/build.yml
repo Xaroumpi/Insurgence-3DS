@@ -161,6 +161,143 @@ jobs:
 
           git -C runtime diff > build-logs/memory-patch.diff
 
+      
+      - name: Apply texture pool optimization
+        working-directory: rmxp3ds
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path("runtime")
+
+          def find_source(name, marker):
+              matches = [
+                  p for p in root.rglob(name)
+                  if marker in p.read_text(errors="ignore")
+              ]
+              assert len(matches) == 1, matches
+              return matches[0]
+
+          def replace_once(source, old, new):
+              assert source.count(old) == 1, old
+              return source.replace(old, new, 1)
+
+          # Disable retained texture caching for this test.
+          pool_kib = 0
+
+          header = find_source(
+              "texpool.h",
+              "TexPool(uint32_t maxMemSize"
+          )
+
+          source = header.read_text()
+
+          source = replace_once(
+              source,
+              "4000000 /* 4 MB */",
+              str(pool_kib * 1024) + " /* Insurgence cache budget */"
+          )
+
+          header.write_text(source)
+
+          pool = find_source(
+              "texpool.cpp",
+              "void TexPool::release"
+          )
+
+          source = pool.read_text()
+
+          # Account for actual padded texture sizes.
+          source = replace_once(
+              source,
+              "return s.first * s.second * 4;",
+              """#ifdef __3DS__
+              uint32_t w = 8;
+              uint32_t h = 8;
+              while (w < s.first) w <<= 1;
+              while (h < s.second) h <<= 1;
+              return w * h * 4;
+          #else
+              return s.first * s.second * 4;
+          #endif"""
+          )
+
+          source = replace_once(
+              source,
+              "disabled(false)",
+              "disabled(maxMemSize == 0)"
+          )
+
+          # Never cache textures larger than the budget.
+          source = replace_once(
+              source,
+              "uint32_t newMemSize = p->memSize + byteCount(size);",
+              """if (byteCount(size) > p->maxMemSize)
+              {
+                  TEXFBO::fini(obj);
+                  return;
+              }
+
+              uint32_t newMemSize = p->memSize + byteCount(size);"""
+          )
+
+          source = replace_once(
+              source,
+              '#include "texpool.h"',
+              '#include "texpool.h"\n#include <cstdio>'
+          )
+
+          source = replace_once(
+              source,
+              "p = new TexPoolPrivate(maxMemSize);",
+              """p = new TexPoolPrivate(maxMemSize);
+          #ifdef __3DS__
+              std::fprintf(stderr,
+                  "[3DS TEXPOOL] Cache budget: %lu bytes\\n",
+                  (unsigned long)maxMemSize);
+          #endif"""
+          )
+
+          pool.write_text(source)
+
+          # Add diagnostics for image decoding failures.
+          bitmap = find_source(
+              "bitmap.cpp",
+              "Bitmap::Bitmap(const char *filename)"
+          )
+
+          source = bitmap.read_text()
+
+          marker = "else if (!handler.gif && !handler.surface) {"
+
+          source = replace_once(
+              source,
+              marker,
+              marker + """
+          #ifdef __3DS__
+              struct mallinfo failedMi = mallinfo();
+              std::fprintf(stderr,
+                  "[3DS DECODE FAILURE] %s\\n", filename);
+              std::fprintf(stderr,
+                  "[3DS DECODE MEMORY] Arena=%lu Used=%lu Free=%lu\\n",
+                  (unsigned long)failedMi.arena,
+                  (unsigned long)failedMi.uordblks,
+                  (unsigned long)failedMi.fordblks);
+          #endif
+          """
+          )
+
+          bitmap.write_text(source)
+
+          print("Texture pool accounting corrected.")
+          print("Texture pool hard limit enforced.")
+          print("Cache budget:", pool_kib, "KiB")
+          print("Image decoding diagnostics enabled.")
+          PY
+
+          git -C runtime diff > build-logs/texture-patch.diff
+
+
       - name: Prepare build environment
         working-directory: rmxp3ds
         run: |
